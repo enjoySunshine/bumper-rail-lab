@@ -151,6 +151,7 @@ declare module "shapes/Shape" {
         readonly PARTICLE: 64;
         readonly CYLINDER: 128;
         readonly TRIMESH: 256;
+        readonly CAPSULE: 512;
     };
     export type ShapeType = typeof SHAPE_TYPES[keyof typeof SHAPE_TYPES];
     export type ShapeOptions = ConstructorParameters<typeof Shape>[0];
@@ -174,6 +175,7 @@ declare module "shapes/Shape" {
             readonly PARTICLE: 64;
             readonly CYLINDER: 128;
             readonly TRIMESH: 256;
+            readonly CAPSULE: 512;
         };
         constructor(options?: {
             type?: ShapeType;
@@ -423,6 +425,20 @@ declare module "shapes/Trimesh" {
         static createTorus(radius?: number, tube?: number, radialSegments?: number, tubularSegments?: number, arc?: number): Trimesh;
     }
 }
+declare module "shapes/Capsule" {
+    import { Shape } from "shapes/Shape";
+    import { Vec3 } from "math/Vec3";
+    import type { Quaternion } from "math/Quaternion";
+    export class Capsule extends Shape {
+        radius: number;
+        height: number;
+        constructor(radius?: number, height?: number);
+        updateBoundingSphereRadius(): void;
+        volume(): number;
+        calculateLocalInertia(mass: number, target?: Vec3): Vec3;
+        calculateWorldAABB(position: Vec3, quaternion: Quaternion, min: Vec3, max: Vec3): void;
+    }
+}
 declare module "math/JacobianElement" {
     import { Vec3 } from "math/Vec3";
     export class JacobianElement {
@@ -623,6 +639,7 @@ declare module "world/Narrowphase" {
     import type { Trimesh } from "shapes/Trimesh";
     import type { Heightfield } from "shapes/Heightfield";
     import { Cylinder } from "shapes/Cylinder";
+    import type { Capsule } from "shapes/Capsule";
     import type { ContactMaterial } from "material/ContactMaterial";
     import type { World } from "world/World";
     export const COLLISION_TYPES: {
@@ -651,6 +668,7 @@ declare module "world/Narrowphase" {
         particleCylinder: 192;
         sphereTrimesh: 257;
         planeTrimesh: 258;
+        sphereCapsule: 513;
     };
     export type CollisionType = typeof COLLISION_TYPES[keyof typeof COLLISION_TYPES];
     export class Narrowphase {
@@ -680,6 +698,7 @@ declare module "world/Narrowphase" {
         get [COLLISION_TYPES.convexParticle](): (sj: ConvexPolyhedron, si: Particle, xj: Vec3, xi: Vec3, qj: Quaternion, qi: Quaternion, bj: Body, bi: Body, rsi?: Shape | null | undefined, rsj?: Shape | null | undefined, justTest?: boolean | undefined) => true | void;
         get [COLLISION_TYPES.cylinderCylinder](): (si: ConvexPolyhedron, sj: ConvexPolyhedron, xi: Vec3, xj: Vec3, qi: Quaternion, qj: Quaternion, bi: Body, bj: Body, rsi?: Shape | null | undefined, rsj?: Shape | null | undefined, justTest?: boolean | undefined, faceListA?: number[] | null | undefined, faceListB?: number[] | null | undefined) => true | void;
         get [COLLISION_TYPES.sphereCylinder](): (si: Sphere, sj: ConvexPolyhedron, xi: Vec3, xj: Vec3, qi: Quaternion, qj: Quaternion, bi: Body, bj: Body, rsi?: Shape | null | undefined, rsj?: Shape | null | undefined, justTest?: boolean | undefined) => true | void;
+        get [COLLISION_TYPES.sphereCapsule](): (si: Sphere, sj: Capsule, xi: Vec3, xj: Vec3, qi: Quaternion, qj: Quaternion, bi: Body, bj: Body, rsi?: Shape | null | undefined, rsj?: Shape | null | undefined, justTest?: boolean | undefined) => boolean | void;
         get [COLLISION_TYPES.planeCylinder](): (planeShape: Plane, convexShape: ConvexPolyhedron, planePosition: Vec3, convexPosition: Vec3, planeQuat: Quaternion, convexQuat: Quaternion, planeBody: Body, convexBody: Body, si?: Shape | undefined, sj?: Shape | undefined, justTest?: boolean | undefined) => true | void;
         get [COLLISION_TYPES.boxCylinder](): (si: Box, sj: ConvexPolyhedron, xi: Vec3, xj: Vec3, qi: Quaternion, qj: Quaternion, bi: Body, bj: Body, rsi?: Shape | null | undefined, rsj?: Shape | null | undefined, justTest?: boolean | undefined) => true | void;
         get [COLLISION_TYPES.convexCylinder](): (si: ConvexPolyhedron, sj: ConvexPolyhedron, xi: Vec3, xj: Vec3, qi: Quaternion, qj: Quaternion, bi: Body, bj: Body, rsi?: Shape | null | undefined, rsj?: Shape | null | undefined, justTest?: boolean | undefined, faceListA?: number[] | null | undefined, faceListB?: number[] | null | undefined) => true | void;
@@ -710,6 +729,7 @@ declare module "world/Narrowphase" {
         convexParticle(sj: ConvexPolyhedron, si: Particle, xj: Vec3, xi: Vec3, qj: Quaternion, qi: Quaternion, bj: Body, bi: Body, rsi?: Shape | null, rsj?: Shape | null, justTest?: boolean): true | void;
         heightfieldCylinder(hfShape: Heightfield, convexShape: Cylinder, hfPos: Vec3, convexPos: Vec3, hfQuat: Quaternion, convexQuat: Quaternion, hfBody: Body, convexBody: Body, rsi?: Shape | null, rsj?: Shape | null, justTest?: boolean): true | void;
         particleCylinder(si: Particle, sj: Cylinder, xi: Vec3, xj: Vec3, qi: Quaternion, qj: Quaternion, bi: Body, bj: Body, rsi?: Shape | null, rsj?: Shape | null, justTest?: boolean): true | void;
+        sphereCapsule(si: Sphere, sj: Capsule, xi: Vec3, xj: Vec3, qi: Quaternion, qj: Quaternion, bi: Body, bj: Body, rsi?: Shape | null, rsj?: Shape | null, justTest?: boolean): boolean | void;
         sphereTrimesh(sphereShape: Sphere, trimeshShape: Trimesh, spherePos: Vec3, trimeshPos: Vec3, sphereQuat: Quaternion, trimeshQuat: Quaternion, sphereBody: Body, trimeshBody: Body, rsi?: Shape | null, rsj?: Shape | null, justTest?: boolean): true | void;
         planeTrimesh(planeShape: Plane, trimeshShape: Trimesh, planePos: Vec3, trimeshPos: Vec3, planeQuat: Quaternion, trimeshQuat: Quaternion, planeBody: Body, trimeshBody: Body, rsi?: Shape | null, rsj?: Shape | null, justTest?: boolean): true | void;
     }
@@ -879,6 +899,7 @@ declare module "collision/Ray" {
     import type { Heightfield } from "shapes/Heightfield";
     import type { ConvexPolyhedron } from "shapes/ConvexPolyhedron";
     import type { Trimesh } from "shapes/Trimesh";
+    import type { Capsule } from "shapes/Capsule";
     import type { World } from "world/World";
     export const RAY_MODES: {
         readonly CLOSEST: 1;
@@ -927,6 +948,7 @@ declare module "collision/Ray" {
         get [Shape.types.TRIMESH](): (mesh: Trimesh, quat: Quaternion, position: Vec3, body: Body, reportedShape: Shape, options?: {
             faceList?: any[] | undefined;
         } | undefined) => void;
+        get [Shape.types.CAPSULE](): (capsule: Capsule, quat: Quaternion, position: Vec3, body: Body, reportedShape: Shape) => void;
         constructor(from?: Vec3, to?: Vec3);
         intersectWorld(world: World, options: RayOptions): boolean;
         intersectBody(body: Body, result?: RaycastResult): void;
@@ -941,6 +963,7 @@ declare module "collision/Ray" {
         _intersectConvex(shape: ConvexPolyhedron, quat: Quaternion, position: Vec3, body: Body, reportedShape: Shape, options?: {
             faceList: number[];
         }): void;
+        _intersectCapsule(capsule: Capsule, quat: Quaternion, position: Vec3, body: Body, reportedShape: Shape): void;
         _intersectTrimesh(mesh: Trimesh, quat: Quaternion, position: Vec3, body: Body, reportedShape: Shape, options?: {
             faceList?: any[];
         }): void;
@@ -1592,6 +1615,7 @@ declare module "cannon-es" {
     export * from "shapes/Sphere";
     export * from "shapes/Heightfield";
     export * from "shapes/Trimesh";
+    export * from "shapes/Capsule";
     export * from "solver/GSSolver";
     export * from "solver/Solver";
     export * from "solver/SplitSolver";

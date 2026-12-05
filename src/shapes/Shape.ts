@@ -25,6 +25,8 @@ export const SHAPE_TYPES = {
   CYLINDER: 128,
   /** TRIMESH */
   TRIMESH: 256,
+  /** CAPSULE (round-head rail) */
+  CAPSULE: 512,
 } as const
 
 /**

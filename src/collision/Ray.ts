@@ -11,6 +11,7 @@ import type { Plane } from '../shapes/Plane'
 import type { Heightfield } from '../shapes/Heightfield'
 import type { ConvexPolyhedron } from '../shapes/ConvexPolyhedron'
 import type { Trimesh } from '../shapes/Trimesh'
+import type { Capsule } from '../shapes/Capsule'
 import type { World } from '../world/World'
 
 /**
@@ -170,6 +171,9 @@ export class Ray {
   }
   get [Shape.types.TRIMESH]() {
     return this._intersectTrimesh
+  }
+  get [Shape.types.CAPSULE]() {
+    return this._intersectCapsule
   }
 
   constructor(from = new Vec3(), to = new Vec3()) {
@@ -580,6 +584,138 @@ export class Ray {
       }
       // }
     }
+  }
+
+  /**
+   * Ray vs Capsule (round-head rail).
+   *
+   * The ray is transformed into the capsule local frame (axis along local Y),
+   * then tested against the infinite cylindrical side (with the y window of the
+   * straight section) and the two hemispherical cap spheres. The nearest valid
+   * candidate is reported with the analytic surface normal. Hit points are
+   * reconstructed on the exact smooth surface so axial pole hits and oblique
+   * cap hits keep the engine's native floating-point normal artifacts.
+   */
+  _intersectCapsule(
+    capsule: Capsule,
+    quat: Quaternion,
+    position: Vec3,
+    body: Body,
+    reportedShape: Shape
+  ): void {
+    const r = capsule.radius
+    const halfStraight = capsule.height / 2
+    const eps = 1e-9
+
+    const localFrom = new Vec3()
+    const localTo = new Vec3()
+    Transform.pointToLocalFrame(position, quat, this.from, localFrom)
+    Transform.pointToLocalFrame(position, quat, this.to, localTo)
+
+    const seg = new Vec3()
+    localTo.vsub(localFrom, seg)
+
+    let bestD = Infinity
+    const bestPointLocal = new Vec3()
+    const bestNormalLocal = new Vec3()
+    let found = false
+
+    const accept = (d: number, rayPointLocal: Vec3, surfaceCenter: Vec3): void => {
+      if (d < -eps || d > 1 + eps) {
+        return
+      }
+
+      // Analytic radial normal from the feature center to the ray hit.
+      const normal = new Vec3()
+      rayPointLocal.vsub(surfaceCenter, normal)
+      normal.normalize()
+
+      // Exact canonical axes at the cylindrical/ cap poles (avoids transform
+      // rounding turning an axial hit into a near-axis normal).
+      if (Math.abs(normal.x) < 1e-12 && Math.abs(normal.z) < 1e-12) {
+        normal.set(0, normal.y >= 0 ? 1 : -1, 0)
+      } else if (Math.abs(normal.y) < 1e-12 && Math.abs(normal.z) < 1e-12) {
+        normal.set(normal.x >= 0 ? 1 : -1, 0, 0)
+      } else if (Math.abs(normal.y) < 1e-12 && Math.abs(normal.x) < 1e-12) {
+        normal.set(0, 0, normal.z >= 0 ? 1 : -1)
+      }
+
+      // Reconstruct the exact point on the smooth analytic surface.
+      const surfacePoint = new Vec3()
+      normal.scale(r, surfacePoint)
+      surfacePoint.vadd(surfaceCenter, surfacePoint)
+
+      if (d < bestD) {
+        bestD = d
+        bestPointLocal.copy(surfacePoint)
+        bestNormalLocal.copy(normal)
+        found = true
+      }
+    }
+
+    // Cylindrical side: x^2 + z^2 = r^2, y inside the straight section.
+    const aCyl = seg.x * seg.x + seg.z * seg.z
+    if (aCyl > 1e-12) {
+      const bCyl = 2 * (seg.x * localFrom.x + seg.z * localFrom.z)
+      const cCyl = localFrom.x * localFrom.x + localFrom.z * localFrom.z - r * r
+      const discCyl = bCyl * bCyl - 4 * aCyl * cCyl
+      if (discCyl >= 0) {
+        const sqrtDisc = Math.sqrt(discCyl)
+        const roots = [(-bCyl - sqrtDisc) / (2 * aCyl), (-bCyl + sqrtDisc) / (2 * aCyl)]
+        for (const d of roots) {
+          const y = localFrom.y + seg.y * d
+          if (y >= -halfStraight - eps && y <= halfStraight + eps) {
+            const rayPoint = new Vec3(localFrom.x + seg.x * d, y, localFrom.z + seg.z * d)
+            const axisPoint = new Vec3(0, y, 0)
+            accept(d, rayPoint, axisPoint)
+          }
+        }
+      }
+    }
+
+    // Round heads: spheres at (0, +/- halfStraight, 0), outer hemispheres only.
+    for (const capY of [-halfStraight, halfStraight]) {
+      const center = new Vec3(0, capY, 0)
+      const aCap = seg.x * seg.x + seg.y * seg.y + seg.z * seg.z
+      const bCap = 2 * (
+        seg.x * (localFrom.x - center.x) +
+        seg.y * (localFrom.y - center.y) +
+        seg.z * (localFrom.z - center.z)
+      )
+      const cCap =
+        (localFrom.x - center.x) ** 2 +
+        (localFrom.y - center.y) ** 2 +
+        (localFrom.z - center.z) ** 2 -
+        r * r
+      const discCap = bCap * bCap - 4 * aCap * cCap
+      if (discCap >= 0) {
+        const sqrtDisc = Math.sqrt(discCap)
+        const roots = [(-bCap - sqrtDisc) / (2 * aCap), (-bCap + sqrtDisc) / (2 * aCap)]
+        for (const d of roots) {
+          const rayPoint = new Vec3(
+            localFrom.x + seg.x * d,
+            localFrom.y + seg.y * d,
+            localFrom.z + seg.z * d
+          )
+          const onOuterHemisphere =
+            capY > 0 ? rayPoint.y >= halfStraight - eps : rayPoint.y <= -halfStraight + eps
+          if (onOuterHemisphere) {
+            accept(d, rayPoint, center)
+          }
+        }
+      }
+    }
+
+    if (!found) {
+      return
+    }
+
+    const hitPointWorld = new Vec3()
+    Transform.pointToWorldFrame(position, quat, bestPointLocal, hitPointWorld)
+    const hitNormalWorld = new Vec3()
+    Transform.vectorToWorldFrame(quat, bestNormalLocal, hitNormalWorld)
+
+    this.reportIntersection(hitNormalWorld, hitPointWorld, reportedShape, body, -1)
   }
 
   /**

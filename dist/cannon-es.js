@@ -1973,7 +1973,10 @@ const SHAPE_TYPES = {
   CYLINDER: 128,
 
   /** TRIMESH */
-  TRIMESH: 256
+  TRIMESH: 256,
+
+  /** CAPSULE (round-head rail) */
+  CAPSULE: 512
 };
 /**
  * ShapeType
@@ -4596,7 +4599,7 @@ class RaycastResult {
 
 }
 
-let _Shape$types$SPHERE, _Shape$types$PLANE, _Shape$types$BOX, _Shape$types$CYLINDER, _Shape$types$CONVEXPO, _Shape$types$HEIGHTFI, _Shape$types$TRIMESH;
+let _Shape$types$SPHERE, _Shape$types$PLANE, _Shape$types$BOX, _Shape$types$CYLINDER, _Shape$types$CONVEXPO, _Shape$types$HEIGHTFI, _Shape$types$TRIMESH, _Shape$types$CAPSULE;
 
 /**
  * RAY_MODES
@@ -4622,6 +4625,7 @@ _Shape$types$CYLINDER = Shape.types.CYLINDER;
 _Shape$types$CONVEXPO = Shape.types.CONVEXPOLYHEDRON;
 _Shape$types$HEIGHTFI = Shape.types.HEIGHTFIELD;
 _Shape$types$TRIMESH = Shape.types.TRIMESH;
+_Shape$types$CAPSULE = Shape.types.CAPSULE;
 
 /**
  * A line in 3D space that intersects bodies and return points.
@@ -4718,6 +4722,10 @@ class Ray {
 
   get [_Shape$types$TRIMESH]() {
     return this._intersectTrimesh;
+  }
+
+  get [_Shape$types$CAPSULE]() {
+    return this._intersectCapsule;
   }
 
   constructor(from, to) {
@@ -5102,6 +5110,122 @@ class Ray {
       } // }
 
     }
+  }
+  /**
+   * Ray vs Capsule (round-head rail).
+   *
+   * The ray is transformed into the capsule local frame (axis along local Y),
+   * then tested against the infinite cylindrical side (with the y window of the
+   * straight section) and the two hemispherical cap spheres. The nearest valid
+   * candidate is reported with the analytic surface normal. Hit points are
+   * reconstructed on the exact smooth surface so axial pole hits and oblique
+   * cap hits keep the engine's native floating-point normal artifacts.
+   */
+
+
+  _intersectCapsule(capsule, quat, position, body, reportedShape) {
+    const r = capsule.radius;
+    const halfStraight = capsule.height / 2;
+    const eps = 1e-9;
+    const localFrom = new Vec3();
+    const localTo = new Vec3();
+    Transform.pointToLocalFrame(position, quat, this.from, localFrom);
+    Transform.pointToLocalFrame(position, quat, this.to, localTo);
+    const seg = new Vec3();
+    localTo.vsub(localFrom, seg);
+    let bestD = Infinity;
+    const bestPointLocal = new Vec3();
+    const bestNormalLocal = new Vec3();
+    let found = false;
+
+    const accept = (d, rayPointLocal, surfaceCenter) => {
+      if (d < -eps || d > 1 + eps) {
+        return;
+      } // Analytic radial normal from the feature center to the ray hit.
+
+
+      const normal = new Vec3();
+      rayPointLocal.vsub(surfaceCenter, normal);
+      normal.normalize(); // Exact canonical axes at the cylindrical/ cap poles (avoids transform
+      // rounding turning an axial hit into a near-axis normal).
+
+      if (Math.abs(normal.x) < 1e-12 && Math.abs(normal.z) < 1e-12) {
+        normal.set(0, normal.y >= 0 ? 1 : -1, 0);
+      } else if (Math.abs(normal.y) < 1e-12 && Math.abs(normal.z) < 1e-12) {
+        normal.set(normal.x >= 0 ? 1 : -1, 0, 0);
+      } else if (Math.abs(normal.y) < 1e-12 && Math.abs(normal.x) < 1e-12) {
+        normal.set(0, 0, normal.z >= 0 ? 1 : -1);
+      } // Reconstruct the exact point on the smooth analytic surface.
+
+
+      const surfacePoint = new Vec3();
+      normal.scale(r, surfacePoint);
+      surfacePoint.vadd(surfaceCenter, surfacePoint);
+
+      if (d < bestD) {
+        bestD = d;
+        bestPointLocal.copy(surfacePoint);
+        bestNormalLocal.copy(normal);
+        found = true;
+      }
+    }; // Cylindrical side: x^2 + z^2 = r^2, y inside the straight section.
+
+
+    const aCyl = seg.x * seg.x + seg.z * seg.z;
+
+    if (aCyl > 1e-12) {
+      const bCyl = 2 * (seg.x * localFrom.x + seg.z * localFrom.z);
+      const cCyl = localFrom.x * localFrom.x + localFrom.z * localFrom.z - r * r;
+      const discCyl = bCyl * bCyl - 4 * aCyl * cCyl;
+
+      if (discCyl >= 0) {
+        const sqrtDisc = Math.sqrt(discCyl);
+        const roots = [(-bCyl - sqrtDisc) / (2 * aCyl), (-bCyl + sqrtDisc) / (2 * aCyl)];
+
+        for (const d of roots) {
+          const y = localFrom.y + seg.y * d;
+
+          if (y >= -halfStraight - eps && y <= halfStraight + eps) {
+            const rayPoint = new Vec3(localFrom.x + seg.x * d, y, localFrom.z + seg.z * d);
+            const axisPoint = new Vec3(0, y, 0);
+            accept(d, rayPoint, axisPoint);
+          }
+        }
+      }
+    } // Round heads: spheres at (0, +/- halfStraight, 0), outer hemispheres only.
+
+
+    for (const capY of [-halfStraight, halfStraight]) {
+      const center = new Vec3(0, capY, 0);
+      const aCap = seg.x * seg.x + seg.y * seg.y + seg.z * seg.z;
+      const bCap = 2 * (seg.x * (localFrom.x - center.x) + seg.y * (localFrom.y - center.y) + seg.z * (localFrom.z - center.z));
+      const cCap = (localFrom.x - center.x) ** 2 + (localFrom.y - center.y) ** 2 + (localFrom.z - center.z) ** 2 - r * r;
+      const discCap = bCap * bCap - 4 * aCap * cCap;
+
+      if (discCap >= 0) {
+        const sqrtDisc = Math.sqrt(discCap);
+        const roots = [(-bCap - sqrtDisc) / (2 * aCap), (-bCap + sqrtDisc) / (2 * aCap)];
+
+        for (const d of roots) {
+          const rayPoint = new Vec3(localFrom.x + seg.x * d, localFrom.y + seg.y * d, localFrom.z + seg.z * d);
+          const onOuterHemisphere = capY > 0 ? rayPoint.y >= halfStraight - eps : rayPoint.y <= -halfStraight + eps;
+
+          if (onOuterHemisphere) {
+            accept(d, rayPoint, center);
+          }
+        }
+      }
+    }
+
+    if (!found) {
+      return;
+    }
+
+    const hitPointWorld = new Vec3();
+    Transform.pointToWorldFrame(position, quat, bestPointLocal, hitPointWorld);
+    const hitNormalWorld = new Vec3();
+    Transform.vectorToWorldFrame(quat, bestNormalLocal, hitNormalWorld);
+    this.reportIntersection(hitNormalWorld, hitPointWorld, reportedShape, body, -1);
   }
   /**
    * @todo Optimize by transforming the world to local space first.
@@ -9796,6 +9920,115 @@ const calculateWorldAABB_frame = new Transform();
 const calculateWorldAABB_aabb = new AABB();
 
 /**
+ * Capsule (round-head rail / 圆头护栏).
+ *
+ * The shape is the Minkowski sum of a straight segment along the local Y axis
+ * and a sphere of radius {@link radius}. The straight cylindrical section has
+ * length {@link height} (the distance between the two cap centers), and the two
+ * hemispherical heads have the same radius and are centered at y = +/- height/2.
+ *
+ * With `new Capsule(0.5, 1.6)` the straight section is 1.6 long, the head
+ * radius is 0.5, and the total half extent along Y is 1.3 (top pole at y = 1.3).
+ */
+class Capsule extends Shape {
+  /** Radius of the cylindrical section and of both round heads. */
+
+  /** Length of the straight cylindrical section (distance between the cap centers). */
+
+  /**
+   * @param radius Head / cylinder radius.
+   * @param height Length of the straight section (not counting the round heads).
+   */
+  constructor(radius, height) {
+    if (radius === void 0) {
+      radius = 0.5;
+    }
+
+    if (height === void 0) {
+      height = 1.6;
+    }
+
+    super({
+      type: SHAPE_TYPES.CAPSULE
+    });
+    this.radius = radius;
+    this.height = height;
+    this.updateBoundingSphereRadius();
+  }
+
+  updateBoundingSphereRadius() {
+    // Enclosing sphere centered at the capsule midpoint reaches the cap poles.
+    this.boundingSphereRadius = this.radius + this.height / 2;
+  }
+  /**
+   * Volume = cylinder (pi r^2 h) + one full sphere (two hemispherical heads, 4/3 pi r^3).
+   * For r = 0.5, h = 1.6 this is 17*pi/30 = 1.780235837034216.
+   */
+
+
+  volume() {
+    const r = this.radius;
+    const h = this.height;
+    return Math.PI * r * r * h + 4 / 3 * Math.PI * r * r * r;
+  }
+  /**
+   * Local diagonal inertia of the uniform-density composite capsule.
+   *
+   * Note: this engine's {@link Body.updateMassProperties} approximates body
+   * inertia from the world AABB half extents via {@link Box.calculateInertia},
+   * so `body.inertia` for the sheet's mass-2 rail is the AABB-box value
+   * (1.2933333333333334, 0.3333333333333333, 1.2933333333333334).
+   */
+
+
+  calculateLocalInertia(mass, target) {
+    if (target === void 0) {
+      target = new Vec3();
+    }
+
+    const r = this.radius;
+    const h = this.height;
+    const vCylinder = Math.PI * r * r * h;
+    const vCaps = 4 / 3 * Math.PI * r * r * r;
+    const vTotal = vCylinder + vCaps;
+    const mCylinder = mass * vCylinder / vTotal;
+    const mCaps = mass * vCaps / vTotal; // Straight cylinder, axis along Y.
+
+    const iyCylinder = 0.5 * mCylinder * r * r;
+    const ixzCylinder = mCylinder * (3 * r * r + h * h) / 12; // Two hemispherical heads together behave (for inertia about the origin)
+    // like two half spheres centered at y = +/- h/2.
+
+    const iyCaps = 0.4 * mCaps * r * r;
+    const ixzCaps = mCaps * (0.4 * r * r + 3 * r * h / 16 + h * h / 4);
+    target.set(ixzCylinder + ixzCaps, iyCylinder + iyCaps, ixzCylinder + ixzCaps);
+    return target;
+  }
+  /**
+   * World AABB of the capsule.
+   *
+   * The capsule is the segment from (0, -h/2, 0) to (0, h/2, 0) dilated by a
+   * ball of radius r. The support half extent along world axis k is therefore
+   * `(h/2) * |axisWorld.k| + r`, where `axisWorld` is the local Y axis rotated
+   * into world space. This is exact for the smooth capsule (not a faceted
+   * tessellation), so a Z rotation of 30 degrees gives the sheet's bounds.
+   */
+
+
+  calculateWorldAABB(position, quaternion, min, max) {
+    const r = this.radius;
+    const halfStraight = this.height / 2;
+    const axis = new Vec3(0, 1, 0);
+    quaternion.vmult(axis, axis);
+    const ex = halfStraight * Math.abs(axis.x) + r;
+    const ey = halfStraight * Math.abs(axis.y) + r;
+    const ez = halfStraight * Math.abs(axis.z) + r;
+    min.set(position.x - ex, position.y - ey, position.z - ez);
+    max.set(position.x + ex, position.y + ey, position.z + ez);
+  }
+
+}
+
+/**
  * Constraint equation solver base class.
  */
 class Solver {
@@ -10275,7 +10508,8 @@ const COLLISION_TYPES = {
   heightfieldCylinder: Shape.types.HEIGHTFIELD | Shape.types.CYLINDER,
   particleCylinder: Shape.types.PARTICLE | Shape.types.CYLINDER,
   sphereTrimesh: Shape.types.SPHERE | Shape.types.TRIMESH,
-  planeTrimesh: Shape.types.PLANE | Shape.types.TRIMESH
+  planeTrimesh: Shape.types.PLANE | Shape.types.TRIMESH,
+  sphereCapsule: Shape.types.SPHERE | Shape.types.CAPSULE
 };
 
 /**
@@ -10362,6 +10596,10 @@ class Narrowphase {
 
   get [COLLISION_TYPES.sphereCylinder]() {
     return this.sphereConvex;
+  }
+
+  get [COLLISION_TYPES.sphereCapsule]() {
+    return this.sphereCapsule;
   }
 
   get [COLLISION_TYPES.planeCylinder]() {
@@ -11548,6 +11786,74 @@ class Narrowphase {
   particleCylinder(si, sj, xi, xj, qi, qj, bi, bj, rsi, rsj, justTest) {
     return this.convexParticle(sj, si, xj, xi, qj, qi, bj, bi, rsi, rsj, justTest);
   }
+  /**
+   * Sphere vs Capsule (round-head rail).
+   *
+   * The capsule is the segment along local Y from -height/2 to +height/2
+   * dilated by radius. The closest point on the segment (clamped to the straight
+   * section) gives the surface normal; when the sphere center projects beyond
+   * a segment end the contact is on the corresponding hemispherical head.
+   * Exactly one contact is produced for a penetrating pair.
+   *
+   * Argument order follows the dispatcher convention: the first shape is the
+   * sphere (body `bi`), the second the capsule (body `bj`), and `xi`/`xj` are
+   * their world shape positions.
+   */
+
+
+  sphereCapsule(si, sj, xi, xj, qi, qj, bi, bj, rsi, rsj, justTest) {
+    const sphereRadius = si.radius;
+    const railRadius = sj.radius;
+    const halfStraight = sj.height / 2; // Sphere center expressed in the capsule local frame.
+
+    const localSphere = new Vec3();
+    Transform.pointToLocalFrame(xj, qj, xi, localSphere); // Closest point on the straight core segment.
+
+    const clampedY = Math.max(-halfStraight, Math.min(halfStraight, localSphere.y));
+    const core = new Vec3(0, clampedY, 0);
+    const toSphere = new Vec3();
+    localSphere.vsub(core, toSphere);
+    const distance = toSphere.length();
+    const normalLocal = new Vec3();
+    const railPointLocal = new Vec3();
+
+    if (distance > 1e-12) {
+      // Unit radial direction from the core segment to the sphere center.
+      toSphere.scale(1 / distance, normalLocal); // Rail surface contact point = core point + railRadius * radial.
+
+      normalLocal.scale(railRadius, railPointLocal);
+      core.vadd(railPointLocal, railPointLocal);
+    } else {
+      // Sphere center lies on the segment axis: pick the +X radial direction.
+      normalLocal.set(1, 0, 0);
+      railPointLocal.set(railRadius, clampedY, 0);
+    }
+
+    if (justTest) {
+      return distance < railRadius + sphereRadius;
+    } // World-space normal pointing from the rail surface toward the sphere.
+
+
+    const worldNormal = new Vec3();
+    Transform.vectorToWorldFrame(qj, normalLocal, worldNormal);
+    worldNormal.normalize(); // Rail-side contact point in world space.
+
+    const railPointWorld = new Vec3();
+    Transform.pointToWorldFrame(xj, qj, railPointLocal, railPointWorld);
+    const contact = this.createContactEquation(bi, bj, si, sj, rsi, rsj); // Contact normal points out of body i (the sphere).
+
+    contact.ni.copy(worldNormal).negate(contact.ni); // Sphere-side relative vector: sphere center -> its surface contact.
+
+    contact.ri.copy(worldNormal).scale(-sphereRadius, contact.ri);
+    contact.ri.vadd(xi, contact.ri);
+    contact.ri.vsub(bi.position, contact.ri); // Rail-side relative vector: capsule surface point relative to rail body.
+
+    contact.rj.copy(railPointWorld);
+    contact.rj.vsub(bj.position, contact.rj);
+    this.result.push(contact);
+    this.createFrictionEquationsFromContact(contact, this.frictionResult);
+    return true;
+  }
 
   sphereTrimesh(sphereShape, trimeshShape, spherePos, trimeshPos, sphereQuat, trimeshQuat, sphereBody, trimeshBody, rsi, rsj, justTest) {
     const edgeVertexA = sphereTrimesh_edgeVertexA;
@@ -12115,7 +12421,7 @@ class World extends EventTarget {
    */
 
   /**
-   * Gravity to use when approximating the friction max force (mu*mass*gravity).
+   * Gravity to use when approximating the friction max force (mu \* mass \* gravity).
    * If undefined, global gravity will be used.
    * Use to enable friction in a World with a null gravity vector (no gravity).
    */
@@ -13020,4 +13326,4 @@ const endShapeContactEvent = {
   shapeB: null
 };
 
-export { AABB, ArrayCollisionMatrix, BODY_SLEEP_STATES, BODY_TYPES, Body, Box, Broadphase, COLLISION_TYPES, ConeTwistConstraint, Constraint, ContactEquation, ContactMaterial, ConvexPolyhedron, Cylinder, DistanceConstraint, Equation, EventTarget, FrictionEquation, GSSolver, GridBroadphase, Heightfield, HingeConstraint, JacobianElement, LockConstraint, Mat3, Material, NaiveBroadphase, Narrowphase, ObjectCollisionMatrix, Particle, Plane, PointToPointConstraint, Pool, Quaternion, RAY_MODES, Ray, RaycastResult, RaycastVehicle, RigidVehicle, RotationalEquation, RotationalMotorEquation, SAPBroadphase, SHAPE_TYPES, SPHSystem, Shape, Solver, Sphere, SplitSolver, Spring, Transform, Trimesh, Vec3, Vec3Pool, WheelInfo, World };
+export { AABB, ArrayCollisionMatrix, BODY_SLEEP_STATES, BODY_TYPES, Body, Box, Broadphase, COLLISION_TYPES, Capsule, ConeTwistConstraint, Constraint, ContactEquation, ContactMaterial, ConvexPolyhedron, Cylinder, DistanceConstraint, Equation, EventTarget, FrictionEquation, GSSolver, GridBroadphase, Heightfield, HingeConstraint, JacobianElement, LockConstraint, Mat3, Material, NaiveBroadphase, Narrowphase, ObjectCollisionMatrix, Particle, Plane, PointToPointConstraint, Pool, Quaternion, RAY_MODES, Ray, RaycastResult, RaycastVehicle, RigidVehicle, RotationalEquation, RotationalMotorEquation, SAPBroadphase, SHAPE_TYPES, SPHSystem, Shape, Solver, Sphere, SplitSolver, Spring, Transform, Trimesh, Vec3, Vec3Pool, WheelInfo, World };

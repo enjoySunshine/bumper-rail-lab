@@ -16,6 +16,7 @@ import type { Plane } from '../shapes/Plane'
 import type { Trimesh } from '../shapes/Trimesh'
 import type { Heightfield } from '../shapes/Heightfield'
 import { Cylinder } from '../shapes/Cylinder'
+import type { Capsule } from '../shapes/Capsule'
 import type { ContactMaterial } from '../material/ContactMaterial'
 import type { World } from '../world/World'
 
@@ -49,6 +50,7 @@ export const COLLISION_TYPES = {
   particleCylinder: (Shape.types.PARTICLE | Shape.types.CYLINDER) as 192,
   sphereTrimesh: (Shape.types.SPHERE | Shape.types.TRIMESH) as 257,
   planeTrimesh: (Shape.types.PLANE | Shape.types.TRIMESH) as 258,
+  sphereCapsule: (Shape.types.SPHERE | Shape.types.CAPSULE) as 513,
 }
 
 export type CollisionType = typeof COLLISION_TYPES[keyof typeof COLLISION_TYPES]
@@ -128,6 +130,9 @@ export class Narrowphase {
   }
   get [COLLISION_TYPES.sphereCylinder]() {
     return this.sphereConvex
+  }
+  get [COLLISION_TYPES.sphereCapsule]() {
+    return this.sphereCapsule
   }
   get [COLLISION_TYPES.planeCylinder]() {
     return this.planeConvex
@@ -1662,6 +1667,94 @@ export class Narrowphase {
     justTest?: boolean
   ): true | void {
     return this.convexParticle(sj as ConvexPolyhedron, si, xj, xi, qj, qi, bj, bi, rsi, rsj, justTest)
+  }
+
+  /**
+   * Sphere vs Capsule (round-head rail).
+   *
+   * The capsule is the segment along local Y from -height/2 to +height/2
+   * dilated by radius. The closest point on the segment (clamped to the straight
+   * section) gives the surface normal; when the sphere center projects beyond
+   * a segment end the contact is on the corresponding hemispherical head.
+   * Exactly one contact is produced for a penetrating pair.
+   *
+   * Argument order follows the dispatcher convention: the first shape is the
+   * sphere (body `bi`), the second the capsule (body `bj`), and `xi`/`xj` are
+   * their world shape positions.
+   */
+  sphereCapsule(
+    si: Sphere,
+    sj: Capsule,
+    xi: Vec3,
+    xj: Vec3,
+    qi: Quaternion,
+    qj: Quaternion,
+    bi: Body,
+    bj: Body,
+    rsi?: Shape | null,
+    rsj?: Shape | null,
+    justTest?: boolean
+  ): boolean | void {
+    const sphereRadius = si.radius
+    const railRadius = sj.radius
+    const halfStraight = sj.height / 2
+
+    // Sphere center expressed in the capsule local frame.
+    const localSphere = new Vec3()
+    Transform.pointToLocalFrame(xj, qj, xi, localSphere)
+
+    // Closest point on the straight core segment.
+    const clampedY = Math.max(-halfStraight, Math.min(halfStraight, localSphere.y))
+    const core = new Vec3(0, clampedY, 0)
+    const toSphere = new Vec3()
+    localSphere.vsub(core, toSphere)
+    const distance = toSphere.length()
+
+    const normalLocal = new Vec3()
+    const railPointLocal = new Vec3()
+    if (distance > 1e-12) {
+      // Unit radial direction from the core segment to the sphere center.
+      toSphere.scale(1 / distance, normalLocal)
+      // Rail surface contact point = core point + railRadius * radial.
+      normalLocal.scale(railRadius, railPointLocal)
+      core.vadd(railPointLocal, railPointLocal)
+    } else {
+      // Sphere center lies on the segment axis: pick the +X radial direction.
+      normalLocal.set(1, 0, 0)
+      railPointLocal.set(railRadius, clampedY, 0)
+    }
+
+    if (justTest) {
+      return distance < railRadius + sphereRadius
+    }
+
+    // World-space normal pointing from the rail surface toward the sphere.
+    const worldNormal = new Vec3()
+    Transform.vectorToWorldFrame(qj, normalLocal, worldNormal)
+    worldNormal.normalize()
+
+    // Rail-side contact point in world space.
+    const railPointWorld = new Vec3()
+    Transform.pointToWorldFrame(xj, qj, railPointLocal, railPointWorld)
+
+    const contact = this.createContactEquation(bi, bj, si, sj, rsi, rsj)
+
+    // Contact normal points out of body i (the sphere).
+    contact.ni.copy(worldNormal).negate(contact.ni)
+
+    // Sphere-side relative vector: sphere center -> its surface contact.
+    contact.ri.copy(worldNormal).scale(-sphereRadius, contact.ri)
+    contact.ri.vadd(xi, contact.ri)
+    contact.ri.vsub(bi.position, contact.ri)
+
+    // Rail-side relative vector: capsule surface point relative to rail body.
+    contact.rj.copy(railPointWorld)
+    contact.rj.vsub(bj.position, contact.rj)
+
+    this.result.push(contact)
+    this.createFrictionEquationsFromContact(contact, this.frictionResult)
+
+    return true
   }
 
   sphereTrimesh(
